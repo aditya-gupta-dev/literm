@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- literm "li": black tile with three round corners and one sharp one (bottom-left);
+       the dot of the i is the ▶ prompt. -->
+  <path d="M16 72 A56 56 0 0 1 72 16 H184 A56 56 0 0 1 240 72 V184 A56 56 0 0 1 184 240 H16 Z"
+        fill="#000" stroke="#fff" stroke-width="8" stroke-linejoin="round"/>
+  <rect x="72" y="58" width="32" height="140" rx="16" fill="#fff"/>
+  <rect x="144" y="114" width="32" height="84" rx="16" fill="#fff"/>
+  <path d="M146 54 L146 88 L178 71 Z" fill="#fff" stroke="#fff" stroke-width="10" stroke-linejoin="round"/>
+</svg>

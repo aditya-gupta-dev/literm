@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=li
+GenericName=Terminal
+Comment=literm — a minimal terminal
+Exec=li
+Icon=li
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;prompt;command;literm;
+StartupWMClass=li

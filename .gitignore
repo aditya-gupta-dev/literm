@@ -1,0 +1,4 @@
+li
+*.o
+gen/
+tests/term_test

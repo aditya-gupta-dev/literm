@@ -1,0 +1,80 @@
+# literm — `li`
+
+A minimal, CPU-rendered terminal for Linux/Wayland, inspired by [st](https://st.suckless.org).
+Pitch-black background, soft white text, nothing you don't need.
+
+## Footprint
+
+Measured on Hyprland at a 900×400 window, with fish idle at the prompt:
+
+| | RSS | threads |
+|---|---|---|
+| **li** | **~4.6 MB** (1.4 MB of that is the window's pixel buffer) | 1 |
+| st 0.9 (XWayland, Xft) | ~33.7 MB | 1 |
+
+How it stays small:
+- native Wayland + `wl_shm`; no X11, no GPU, no toolkit
+- fonts via the single-header `stb_truetype` (no FreeType, no fontconfig); glyphs are
+  rasterized on first use and cached as tiny cell-sized alpha maps
+- built-in Unicode width table, so `setlocale()` and its 2 MB locale archive are never loaded
+- written in C-style C++ and linked without libstdc++ and without libm
+  (deps: libwayland-client, libxkbcommon, libc)
+- only redraws changed rows, capped at 60 FPS, synced to compositor frame callbacks;
+  zero wakeups while idle (no cursor blink, no timers)
+- scrollback lines are stored trimmed, so memory is only what you actually use
+
+<img src="assets/li.svg" width="96" alt="li icon">
+
+## Build & install
+
+```sh
+make                         # -> ./li  (needs wayland, wayland-protocols, libxkbcommon)
+make test                    # emulator tests + fuzzing under ASan/UBSan
+make install                 # li + launcher entry + icon into ~/.local (no sudo)
+sudo make install PREFIX=/usr/local   # system-wide instead
+make uninstall
+```
+
+## Config — `~/.config/literm/config`
+
+Created with defaults on first run. Plain `key = value`:
+
+| key | default | |
+|---|---|---|
+| `font` | JetBrains Mono Nerd Font Mono (first found) | any .ttf/.otf |
+| `font_bold` | *(synthetic bold)* | |
+| `font_fallback` | Noto Sans Mono, … | comma-separated, for missing glyphs (CJK etc.) |
+| `font_size` | `15` | pixels |
+| `background` / `foreground` | `000000` / `d8d8d8` | |
+| `cursor` / `selection` | `d8d8d8` / `333333` | |
+| `color0` … `color15` | muted palette | |
+| `cursor_style` | `block` | `block` · `bar` · `underline` |
+| `prompt` | `on` | li's prompt: directory name, then `▶` on the next line |
+| `prompt_symbol` | `▶` | |
+| `autocomplete` | `on` | inline suggestions (fish autosuggestions) |
+| `scrollback` | `3000` | lines |
+| `padding` | `6` | |
+| `fps` | `60` | max frames per second |
+| `shell` | login shell | |
+
+The prompt and autocomplete are applied to the shell li starts: fully for **fish**;
+for **bash**, the prompt plus `show-all-if-ambiguous` (on) or `disable-completion` (off).
+Other shells start unchanged.
+
+## Keys
+
+| | |
+|---|---|
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | copy / paste |
+| `Shift+PgUp` / `Shift+PgDn` | scroll a page |
+| `Shift+Home` / `Shift+End` | top / bottom of scrollback |
+| mouse wheel / touchpad | scroll (in full-screen apps: arrow keys or mouse reports) |
+| drag · double-click · triple-click | select · word · line (`Shift` overrides app mouse mode) |
+| `Ctrl+Shift+=` / `-` / `0` | zoom in / out / reset |
+
+Typing snaps the view back to the bottom.
+
+## Deliberately not included
+
+Tabs, splits, ligatures, color emoji, italics (shown upright), text reflow on resize,
+combining marks, hyperlinks, sixel/images, GPU rendering.
