@@ -1,6 +1,15 @@
 # literm — `li`
 
-A minimal, CPU-rendered terminal for Linux/Wayland, inspired by [st](https://st.suckless.org).
+**A pitch-black, ~5 MB, CPU-rendered Wayland terminal inspired by st.**
+
+<p align="center">
+  <img src="assets/screenshots/fastfetch.png" alt="li running fastfetch" width="820">
+</p>
+<p align="center">
+  <img src="assets/screenshots/prompt.png" alt="li prompt: directory name, ▶ on the next line, inline autosuggestion" width="820">
+  <br><sub>The prompt shows only the directory name, with <code>▶</code> on the next line. Inline suggestions can be turned on or off in the config.</sub>
+</p>
+
 Pitch-black background, soft white text, nothing you don't need.
 
 ## Footprint
