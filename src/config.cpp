@@ -72,6 +72,7 @@ static void defaults() {
 	memcpy(cfg.palette, default_palette, sizeof default_palette);
 	cfg.autocomplete = true;
 	cfg.prompt = true;
+	cfg.restore_dir = true;
 	cfg.scrollback = 3000;
 	cfg.padding = 6;
 	cfg.fps = 60;
@@ -103,6 +104,8 @@ static void write_default(const char *dir, const char *path) {
 		"prompt_symbol = %s\n\n"
 		"# Inline autocomplete (fish autosuggestions): on | off\n"
 		"autocomplete = on\n\n"
+		"# Open new windows in the directory last worked in: on | off\n"
+		"restore_dir = on\n\n"
 		"# Lines of history kept for scrollback.\n"
 		"scrollback = %d\n\n"
 		"padding = %d\n"
@@ -155,6 +158,7 @@ void config_load() {
 		else if (!strcmp(k, "cursor_style"))
 			cfg.cursor_style = !strcmp(v, "bar") ? 1 : !strcmp(v, "underline") ? 2 : 0;
 		else if (!strcmp(k, "prompt")) cfg.prompt = parse_bool(v);
+		else if (!strcmp(k, "restore_dir")) cfg.restore_dir = parse_bool(v);
 		else if (!strcmp(k, "prompt_symbol")) copy(cfg.prompt_symbol, sizeof cfg.prompt_symbol, v);
 		else if (!strcmp(k, "autocomplete")) cfg.autocomplete = parse_bool(v);
 		else if (!strcmp(k, "scrollback")) { int x = atoi(v); cfg.scrollback = x < 0 ? 0 : x > 100000 ? 100000 : x; }

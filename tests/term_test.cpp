@@ -110,6 +110,35 @@ int main() {
 	free(t);
 	term_sel_clear();
 
+	// copying a selection made before the window got narrower must stay in bounds
+	term_resize(40, 4);
+	feed("\033[3J\033[2J\033[H");
+	for (int i = 0; i < 40; i++) feed("\xe6\x97\xa5" + (i % 2) * 3);
+	feed("\r\n\n\n\n\n");
+	term_scroll_view(100);
+	term_sel_start(0, 0, 0);
+	term_sel_extend(39, 0);
+	term_resize(4, 4);
+	t = term_sel_text(&n);
+	CHECK(n <= 4 * 4);
+	free(t);
+	term_sel_clear();
+	term_resize(10, 4);
+
+	// scrollback keeps styles and wide characters
+	feed("\033[3J\033[2J\033[H\033[31mr\033[0m\xe6\x97\xa5\xe6\x9c\xac\033[1;48;2;1;2;3m\xc3\xa9\xe2\x94\x82 \033[0m.\r\n\n\n\n\n");
+	term_scroll_view(100);
+	int len;
+	const Cell *l = term_view_line(0, &len);
+	CHECK(len == 9 && l[0].cp == 'r' && l[0].fg == 1 && l[1].cp == (0x65e5 | A_WIDE) && l[2].cp == (' ' | A_WDUMMY));
+	CHECK(l[3].cp == (0x672c | A_WIDE) && l[5].cp == (0xe9 | A_BOLD) && l[6].cp == (0x2502 | A_BOLD));
+	CHECK(l[7].bg == (COL_RGB | 0x010203) && l[8].cp == '.' && l[8].bg == DEF_BG);
+	term_scroll_view(-100);
+
+	// overwriting an orphaned wide-character half leaves the cell before it alone
+	feed("\033[2J\033[H\xe6\x97\xa5\033[H\033[X" "ab");
+	CHECK(!strcmp(row(0), "ab"));
+
 	// SGR colors
 	feed("\033[1;38;2;1;2;3;48;5;200mX\033[0m");
 	Cell c = T.lines[T.c.y][T.c.x - 1];

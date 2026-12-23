@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <malloc.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
@@ -19,9 +20,13 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 // ---- state --------------------------------------------------------------------------
 static wl_display *dpy;
@@ -40,7 +45,12 @@ static xdg_surface *xsurf;
 static xdg_toplevel *toplevel;
 static uint32_t comp_ver;
 
-struct Buf { wl_buffer *wb; uint32_t *px; size_t size; bool busy; };
+struct Buf {
+	wl_buffer *wb; uint32_t *px; size_t size;
+	bool busy;         // held by the compositor
+	bool stale_all;    // everything / the rows set in `stale` changed in the other buffer since
+	uint8_t *stale;    // per screen row
+};
 static Buf bufs[2];
 static int last_buf = -1;
 static int width, height, scale = 1, bw, bh, pad;
@@ -140,20 +150,6 @@ static inline uint32_t mix(uint32_t f, uint32_t b, uint32_t a) {
 	return r << 16 | g << 8 | bl;
 }
 
-static uint8_t gamma_lut[256];
-static void gamma_init() {   // light-on-dark text needs a slight coverage boost: y = x^0.8
-	for (int i = 0; i < 256; i++) {
-		float x = i / 255.0f, y = x;
-		float x4 = x * x * x * x;   // solve y^5 = x^4 with Newton (no libm needed)
-		for (int k = 0; k < 12 && x > 0; k++) {
-			float y4 = y * y * y * y;
-			y -= (y4 * y - x4) / (5 * y4);
-		}
-		int v = (int)(y * 255 + 0.5f);
-		gamma_lut[i] = (uint8_t)(v > 255 ? 255 : v < 0 ? 0 : v);
-	}
-}
-
 static inline void fill(uint32_t *px, int x, int y, int w, int h, uint32_t c) {
 	if (x < 0) { w += x; x = 0; }
 	if (y < 0) { h += y; y = 0; }
@@ -174,48 +170,105 @@ static int cursor_style() {
 	}
 }
 
-static void draw_row(uint32_t *px, int y, int curx) {
-	int len;
-	const Cell *l = term_view_line(y, &len);
-	uint64_t absy = T.sb_total - T.view + y;
-	int py = pad + y * ch;
-	int thick = ch / 14 > 0 ? ch / 14 : 1;
-	for (int x = 0; x < T.cols; x++) {
-		Cell c = x < len ? l[x] : Cell{ ' ', DEF_FG, DEF_BG };
-		if (c.cp & A_WDUMMY) {
-			if (x > 0 && x - 1 < len && (l[x - 1].cp & A_WIDE)) continue;
-			c.cp = ' ';
-		}
-		uint32_t a = c.cp & A_MASK, cp = c.cp & CP_MASK;
-		int cells = (a & A_WIDE) && x + 1 < T.cols ? 2 : 1;
-		uint32_t fg = rgb_of(c.fg), bg = rgb_of(c.bg);
-		if (a & A_REVERSE) { uint32_t t = fg; fg = bg; bg = t; }
-		if (a & A_FAINT) fg = mix(fg, bg, 140);
-		if (a & A_INVIS) fg = bg;
-		if (T.sel_on && term_sel_has(absy, x)) bg = cfg.selection;
-		bool cur = (x == curx);
-		int cs = cursor_style();
-		if (cur && focused && cs == 0) { bg = cfg.cursor; fg = cfg.bg; }
-
-		int px0 = pad + x * cw, W = cw * cells;
-		fill(px, px0, py, W, ch, bg);
-		if (cp > ' ' && !(a & A_INVIS)) {
-			const uint8_t *g = glyph(cp, a & A_BOLD, cells);
-			if (g) {
-				int maxw = px0 + W > bw ? bw - px0 : W;
-				for (int j = 0; j < ch && py + j < bh; j++) {
-					uint32_t *p = px + (size_t)(py + j) * bw + px0;
-					const uint8_t *gr = g + j * W;
-					for (int i = 0; i < maxw; i++) {
-						uint8_t al = gr[i];
-						if (al) p[i] = al == 255 ? fg : mix(fg, bg, gamma_lut[al]);
-					}
-				}
+// Blend one glyph over its (already painted) background.
+static void blit(uint32_t *p, const uint8_t *g, int w, int h, int stride, uint32_t fg, bool padded) {
+#ifdef __SSE2__
+	if (padded) {   // 4 pixels at a time, same rounding as mix(); alpha 0 leaves a pixel unchanged
+		const __m128i zero = _mm_setzero_si128(), full = _mm_set1_epi16(255), half = _mm_set1_epi16(127);
+		const __m128i div = _mm_set1_epi16((short)0x8081);   // x / 255 == x * 0x8081 >> 23 for 16-bit x
+		const __m128i f = _mm_unpacklo_epi8(_mm_set1_epi32((int)fg), zero);
+		for (int j = 0; j < h; j++, p += bw, g += stride)
+			for (int i = 0; i < w; i += 4) {
+				int a4;
+				memcpy(&a4, g + i, 4);
+				if (!a4) continue;
+				__m128i a = _mm_cvtsi32_si128(a4);
+				a = _mm_unpacklo_epi8(a, a);
+				a = _mm_unpacklo_epi16(a, a);   // aaaa bbbb cccc dddd
+				__m128i a0 = _mm_unpacklo_epi8(a, zero), a1 = _mm_unpackhi_epi8(a, zero);
+				__m128i d = _mm_loadu_si128((__m128i *)(p + i));
+				__m128i lo = _mm_add_epi16(_mm_mullo_epi16(f, a0),
+					_mm_mullo_epi16(_mm_unpacklo_epi8(d, zero), _mm_sub_epi16(full, a0)));
+				__m128i hi = _mm_add_epi16(_mm_mullo_epi16(f, a1),
+					_mm_mullo_epi16(_mm_unpackhi_epi8(d, zero), _mm_sub_epi16(full, a1)));
+				lo = _mm_srli_epi16(_mm_mulhi_epu16(_mm_add_epi16(lo, half), div), 7);
+				hi = _mm_srli_epi16(_mm_mulhi_epu16(_mm_add_epi16(hi, half), div), 7);
+				_mm_storeu_si128((__m128i *)(p + i), _mm_packus_epi16(lo, hi));
 			}
+		return;
+	}
+#endif
+	(void)padded;
+	for (int j = 0; j < h; j++, p += bw, g += stride)
+		for (int i = 0; i < w; i++)
+			if (g[i]) p[i] = g[i] == 255 ? fg : mix(fg, p[i], g[i]);
+}
+
+// `clean`: the row's pixels are all cfg.bg already.
+static void draw_row(uint32_t *px, int y, int curx, bool clean) {
+	struct Colors { uint32_t fg, bg; };
+	static Colors *col;
+	static int ncol;
+	if (ncol < T.cols) { ncol = T.cols; col = (Colors *)realloc(col, sizeof(Colors) * ncol); }
+
+	int len, sel0, sel1;
+	const Cell *l = term_view_line(y, &len);
+	if (len > T.cols) len = T.cols;
+	term_sel_span(T.sb_total - T.view + y, &sel0, &sel1);
+	int py = pad + y * ch, h = py + ch > bh ? bh - py : ch;
+	if (h <= 0) return;
+	int thick = ch / 14 > 0 ? ch / 14 : 1;
+	int cs = cursor_style();
+	bool block = focused && cs == 0;
+
+	// colors of each cell
+	Cell prev{ 0, DEF_FG, DEF_BG };
+	Colors pc{ cfg.fg, cfg.bg };
+	bool plain = clean;
+	for (int x = 0; x < T.cols; x++) {
+		if (x < len) {
+			const Cell &c = l[x];
+			if (((c.cp ^ prev.cp) & A_MASK) || c.fg != prev.fg || c.bg != prev.bg) {
+				prev = c;
+				pc = Colors{ rgb_of(c.fg), rgb_of(c.bg) };
+				if (c.cp & A_REVERSE) { uint32_t t = pc.fg; pc.fg = pc.bg; pc.bg = t; }
+				if (c.cp & A_FAINT) pc.fg = mix(pc.fg, pc.bg, 140);
+				if (c.cp & A_INVIS) pc.fg = pc.bg;
+			}
+		} else pc = Colors{ cfg.fg, cfg.bg };
+		col[x] = pc;
+		if (x >= sel0 && x <= sel1) col[x].bg = cfg.selection;
+		if (x == curx && block) col[x] = Colors{ cfg.bg, cfg.cursor };
+		if (col[x].bg != cfg.bg) plain = false;
+		if (x < len && (l[x].cp & A_WIDE) && x + 1 < T.cols) { col[x + 1] = col[x]; x++; }
+	}
+
+	// background: paint the top scanline, then copy it down
+	if (!plain) {
+		uint32_t *top = px + (size_t)py * bw;
+		int x1 = pad + T.cols * cw < bw ? pad + T.cols * cw : bw;
+		for (int x = 0, i = pad; x < T.cols; x++)
+			for (int e = i + cw < x1 ? i + cw : x1; i < e; i++) top[i] = col[x].bg;
+		if (x1 > pad)
+			for (int j = 1; j < h; j++) memcpy(top + (size_t)j * bw + pad, top + pad, (size_t)(x1 - pad) * 4);
+	}
+
+	for (int x = 0; x < T.cols; x++) {
+		if (x >= len && curx < x) break;   // only blanks left
+		uint32_t c = x < len ? l[x].cp : ' ';
+		if (c & A_WDUMMY) c = (c & A_MASK) | ' ';   // lost its wide half
+		uint32_t cp = c & CP_MASK, fg = col[x].fg;
+		int cells = (c & A_WIDE) && x + 1 < T.cols ? 2 : 1;
+		int px0 = pad + x * cw, W = cw * cells;
+		if (cp > ' ' && !(c & A_INVIS)) {
+			const uint8_t *g = glyph(cp, c & A_BOLD, cells);
+			int stride = glyph_stride(cells);
+			bool padded = px0 + stride <= bw;
+			if (g) blit(px + (size_t)py * bw + px0, g, px0 + W > bw ? bw - px0 : W, h, stride, fg, padded);
 		}
-		if (a & A_UNDER) fill(px, px0, py + baseline + thick, W, thick, fg);
-		if (a & A_STRIKE) fill(px, px0, py + ch / 2, W, thick, fg);
-		if (cur && !(focused && cs == 0)) {
+		if (c & A_UNDER) fill(px, px0, py + baseline + thick, W, thick, fg);
+		if (c & A_STRIKE) fill(px, px0, py + ch / 2, W, thick, fg);
+		if (x == curx && !block) {
 			int t = scale > 1 ? 2 * scale : 2;
 			if (!focused) {   // hollow box when unfocused
 				fill(px, px0, py, W, 1, cfg.cursor);
@@ -232,13 +285,28 @@ static void draw_row(uint32_t *px, int y, int curx) {
 static void buf_release(void *data, wl_buffer *) { ((Buf *)data)->busy = false; }
 static const wl_buffer_listener buf_lis = { .release = buf_release };
 
+static void buf_destroy(Buf *b) {
+	if (b->wb) wl_buffer_destroy(b->wb);
+	if (b->px) munmap(b->px, b->size);
+	free(b->stale);
+	*b = Buf{};
+}
 static void bufs_destroy() {
-	for (Buf &b : bufs) {
-		if (b.wb) wl_buffer_destroy(b.wb);
-		if (b.px) munmap(b.px, b.size);
-		b = Buf{};
-	}
+	for (Buf &b : bufs) buf_destroy(&b);
 	last_buf = -1;
+}
+
+// Idle: the compositor has its own copy of every buffer it released, and draw() can rebuild
+// the pixels from the grid, so hand the memory back.
+static bool bufs_trimmed;
+static void bufs_trim() {
+	for (int i = 0; i < 2; i++) {
+		if (!bufs[i].wb || bufs[i].busy) continue;
+		buf_destroy(&bufs[i]);
+		if (i == last_buf) last_buf = -1;
+	}
+	malloc_trim(0);
+	bufs_trimmed = true;
 }
 
 static bool buf_create(Buf *b) {
@@ -255,6 +323,8 @@ static bool buf_create(Buf *b) {
 	b->px = (uint32_t *)p;
 	b->size = size;
 	b->busy = false;
+	b->stale_all = false;
+	b->stale = (uint8_t *)calloc(T.rows, 1);
 	wl_buffer_add_listener(b->wb, &buf_lis, b);
 	return true;
 }
@@ -276,32 +346,49 @@ static bool draw() {
 			if (i != last_buf && (!bufs[i].wb || !bufs[i].busy)) { bi = i; break; }
 	}
 	if (bi < 0) return false;
-	Buf *b = &bufs[bi];
-	bool full = need_full || T.view != drawn_view;
-	if (!b->wb) {
-		if (!buf_create(b)) return false;
-		if (last_buf >= 0) memcpy(b->px, bufs[last_buf].px, b->size);
-		else full = true;
-	} else if (bi != last_buf && last_buf >= 0) {
-		memcpy(b->px, bufs[last_buf].px, b->size);
-	}
+	Buf *b = &bufs[bi], *o = last_buf >= 0 ? &bufs[last_buf] : nullptr;
+	bool full = need_full || T.view != drawn_view || T.view > 0;   // the whole window changed
+	bool fresh = !b->wb;
+	if (fresh && !buf_create(b)) return false;
+	bool redraw = full || !o;           // paint every row
+	bool zeroed = fresh && !cfg.bg;     // a new buffer is black already
 	uint32_t *px = b->px;
 
 	int cy = T.c.y + T.view;
 	bool show = T.cursor_visible && cy < T.rows;
 	if (drawn_cy >= 0 && drawn_cy < T.rows) T.dirty[drawn_cy] = 1;
 	if (show) T.dirty[cy] = 1;
-	bool allrows = full || T.view > 0;
-	if (full) fill(px, 0, 0, bw, bh, cfg.bg);
 
-	int y0 = T.rows, y1 = -1;
-	for (int y = 0; y < T.rows; y++) {
-		if (!allrows && !T.dirty[y]) continue;
-		T.dirty[y] = 0;
-		if (!full) fill(px, 0, pad + y * ch, pad, ch, cfg.bg);
-		draw_row(px, y, show && y == cy ? T.c.x : -1);
-		if (y < y0) y0 = y;
-		y1 = y;
+	if (redraw) {
+		if (!zeroed) fill(px, 0, 0, bw, bh, cfg.bg);
+	} else if (o != b) {   // catch up with what was drawn into the other buffer
+		if (fresh || b->stale_all) memcpy(px, o->px, b->size);
+		else
+			for (int y = 0; y < T.rows; y++) {
+				if (!b->stale[y] || T.dirty[y]) continue;
+				int py = pad + y * ch, h = py + ch > bh ? bh - py : ch;
+				if (h > 0) memcpy(px + (size_t)py * bw, o->px + (size_t)py * bw, (size_t)h * bw * 4);
+			}
+	}
+	Buf *other = &bufs[!bi];
+	if (redraw) other->stale_all = true;
+	b->stale_all = false;
+	memset(b->stale, 0, T.rows);
+
+	bool any = false;
+	int run = -1;   // first row of the current run of changed rows
+	for (int y = 0; y <= T.rows; y++) {
+		bool d = y < T.rows && T.dirty[y];
+		if (y < T.rows && (d || redraw)) draw_row(px, y, show && y == cy ? T.c.x : -1, redraw);
+		if (d) {
+			T.dirty[y] = 0;
+			if (other->stale) other->stale[y] = 1;
+			any = true;
+			if (run < 0) run = y;
+		} else if (run >= 0) {
+			if (!full) wl_surface_damage_buffer(surf, 0, pad + run * ch, bw, (y - run) * ch);
+			run = -1;
+		}
 	}
 	drawn_cy = show ? cy : -1;
 	if (T.view > 0 && T.sb_count) {   // slim scroll indicator on the right edge
@@ -315,25 +402,33 @@ static bool draw() {
 	T.changed = false;
 	need_full = false;
 	drawn_view = T.view;
-	if (!full && y1 < 0) return true;   // nothing visible changed
+	last_buf = bi;
+	bufs_trimmed = false;
+	last_draw = now_ms();
+	if (!full && !any) return true;   // nothing visible changed
 
 	wl_surface_attach(surf, b->wb, 0, 0);
-	if (full || T.view > 0) wl_surface_damage_buffer(surf, 0, 0, bw, bh);
-	else wl_surface_damage_buffer(surf, 0, pad + y0 * ch, bw, (y1 - y0 + 1) * ch);
+	if (full) wl_surface_damage_buffer(surf, 0, 0, bw, bh);
 	wl_callback *cb = wl_surface_frame(surf);
 	wl_callback_add_listener(cb, &frame_lis, nullptr);
 	frame_pending = true;
 	wl_surface_commit(surf);
 	b->busy = true;
-	last_buf = bi;
-	last_draw = now_ms();
 	return true;
 }
 
+enum { IDLE_MS = 3000 };   // buffers are released after this long without drawing
+
 // Returns a poll timeout (ms) if a draw is due later, -1 otherwise.
 static int maybe_draw() {
-	if (!configured || !(need_full || T.changed)) return -1;
+	if (!configured) return -1;
 	long long t = now_ms();
+	if (!(need_full || T.changed)) {
+		if (bufs_trimmed) return -1;
+		if (t - last_draw < IDLE_MS) return (int)(IDLE_MS - (t - last_draw));
+		bufs_trim();   // once per idle period, then sleep until something happens
+		return -1;
+	}
 	if (T.sync) {
 		if (!sync_since) sync_since = t;
 		if (t - sync_since < 150) return (int)(150 - (t - sync_since));
@@ -381,6 +476,60 @@ static const char *login_shell() {
 	return s && *s ? s : "/bin/sh";
 }
 
+// The directory last worked in, shared by all windows: $XDG_STATE_HOME/literm/last_dir.
+// Written when the focused window's shell changes directory and when a window gets focus,
+// so a new window follows whichever one was used last.
+static bool dir_state_path(char *out, size_t cap, bool create) {
+	const char *xdg = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
+	int n;
+	if (xdg && *xdg == '/') n = snprintf(out, cap, "%s", xdg);
+	else if (home && *home) n = snprintf(out, cap, "%s/.local/state", home);
+	else return false;
+	if (n < 0 || (size_t)n + sizeof "/literm/last_dir" > cap) return false;
+	strcpy(out + n, "/literm");
+	if (create && mkdir(out, 0700) < 0 && errno == ENOENT) {   // no state directory yet
+		for (char *p = out + 1; (p = strchr(p, '/')); p++) { *p = 0; mkdir(out, 0700); *p = '/'; }
+		mkdir(out, 0700);
+	}
+	strcat(out, "/last_dir");
+	return true;
+}
+
+static void dir_save(bool force) {
+	static char last[PATH_MAX];
+	if (!cfg.restore_dir || child <= 0) return;
+	char link[32], cwd[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX + 16];
+	snprintf(link, sizeof link, "/proc/%d/cwd", (int)child);
+	ssize_t n = readlink(link, cwd, sizeof cwd - 1);
+	if (n <= 0) return;
+	cwd[n] = 0;
+	if (!force && !strcmp(cwd, last)) return;
+	strcpy(last, cwd);
+	if (access(cwd, X_OK) || !dir_state_path(path, sizeof path, true)) return;   // e.g. deleted
+	snprintf(tmp, sizeof tmp, "%s.%d", path, (int)getpid());
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0) return;
+	bool ok = write(fd, cwd, n) == n;
+	close(fd);
+	if (!ok || rename(tmp, path) < 0) unlink(tmp);
+}
+
+// Where the shell should start; false: right here. Launchers start li in $HOME or /; anywhere
+// else was chosen on purpose (`cd project; li`) and is kept.
+static bool dir_load(char *path, size_t cap) {
+	char cwd[PATH_MAX], real[PATH_MAX];
+	const char *home = getenv("HOME");
+	if (!cfg.restore_dir || !dir_state_path(path, cap, false)) return false;
+	if (getcwd(cwd, sizeof cwd) && strcmp(cwd, "/") && !(home && realpath(home, real) && !strcmp(cwd, real))) return false;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return false;
+	ssize_t n = read(fd, path, cap - 1);
+	close(fd);
+	if (n <= 0) return false;
+	path[n] = 0;
+	return true;
+}
+
 static void fish_quote(char *out, size_t cap, const char *s) {   // 'single quoted'
 	size_t n = 0;
 	out[n++] = '\'';
@@ -394,6 +543,8 @@ static void fish_quote(char *out, size_t cap, const char *s) {   // 'single quot
 
 static void spawn() {
 	winsize ws = { (unsigned short)T.rows, (unsigned short)T.cols, (unsigned short)bw, (unsigned short)bh };
+	char dir[PATH_MAX];
+	bool moved = dir_load(dir, sizeof dir);   // before the fork: a focus event may rewrite it
 	child = forkpty(&pty, nullptr, nullptr, &ws);
 	if (child < 0) die("forkpty failed");
 	if (child == 0) {
@@ -404,6 +555,7 @@ static void spawn() {
 		unsetenv("LINES");
 		signal(SIGCHLD, SIG_DFL);
 		signal(SIGPIPE, SIG_DFL);
+		if (moved && chdir(dir) == 0) setenv("PWD", dir, 1);
 		const char *sh = login_shell();
 		const char *base = strrchr(sh, '/');
 		base = base ? base + 1 : sh;
@@ -688,6 +840,7 @@ static void kb_enter(void *, wl_keyboard *, uint32_t serial, wl_surface *, wl_ar
 	key_serial = serial;
 	focused = true;
 	T.changed = true;
+	dir_save(true);
 	if (T.focus_events) pty_write("\033[I", 3);
 }
 static void kb_leave(void *, wl_keyboard *, uint32_t, wl_surface *) {
@@ -871,8 +1024,8 @@ static void xs_configure(void *, xdg_surface *s, uint32_t serial) {
 		height = h;
 		relayout();
 	}
+	if (configured && !need_full) wl_surface_commit(surf);   // same size (focus change etc.): just apply the ack
 	configured = true;
-	need_full = true;
 }
 static const xdg_surface_listener xs_lis = { .configure = xs_configure };
 
@@ -920,7 +1073,6 @@ int main(int argc, char **argv) {
 	signal(SIGPIPE, SIG_IGN);
 
 	config_load();
-	gamma_init();
 	fsize = cfg.font_size;
 	if (!font_init(fsize)) die("cannot load font (set 'font = /path/to/font.ttf' in ~/.config/literm/config)");
 
@@ -981,6 +1133,7 @@ int main(int argc, char **argv) {
 				if (r < 0 && errno == EAGAIN) break;
 				exit(0);   // shell exited
 			}
+			if (focused) dir_save(false);
 			if (T.title_changed) {
 				T.title_changed = false;
 				xdg_toplevel_set_title(toplevel, T.title[0] ? T.title : "li");

@@ -1,6 +1,6 @@
 # literm — `li`
 
-**A pitch-black, ~5 MB, CPU-rendered Wayland terminal inspired by st.**
+**A pitch-black, ~3 MB, CPU-rendered Wayland terminal inspired by st.**
 
 <p align="center">
   <img src="assets/screenshots/fastfetch.png" alt="li running fastfetch" width="820">
@@ -18,7 +18,7 @@ Measured on Hyprland at a 900×400 window, with fish idle at the prompt:
 
 | | RSS | threads |
 |---|---|---|
-| **li** | **~4.6 MB** (1.4 MB of that is the window's pixel buffer) | 1 |
+| **li** | **~3 MB** (plus the window's pixel buffer, 1.4 MB, while it is drawing) | 1 |
 | st 0.9 (XWayland, Xft) | ~33.7 MB | 1 |
 
 How it stays small:
@@ -30,7 +30,8 @@ How it stays small:
   (deps: libwayland-client, libxkbcommon, libc)
 - only redraws changed rows, capped at 60 FPS, synced to compositor frame callbacks;
   zero wakeups while idle (no cursor blink, no timers)
-- scrollback lines are stored trimmed, so memory is only what you actually use
+- 3 seconds after the last change the pixel buffer is freed, and rebuilt on the next one
+- scrollback is packed to about a byte per character; the alternate screen exists only while in use
 
 <img src="assets/li.svg" width="96" alt="li icon">
 
@@ -61,6 +62,7 @@ Created with defaults on first run. Plain `key = value`:
 | `prompt` | `on` | li's prompt: directory name, then `▶` on the next line |
 | `prompt_symbol` | `▶` | |
 | `autocomplete` | `on` | inline suggestions (fish autosuggestions) |
+| `restore_dir` | `on` | open new windows in the directory last worked in |
 | `scrollback` | `3000` | lines |
 | `padding` | `6` | |
 | `fps` | `60` | max frames per second |
@@ -69,6 +71,10 @@ Created with defaults on first run. Plain `key = value`:
 The prompt and autocomplete are applied to the shell li starts: fully for **fish**;
 for **bash**, the prompt plus `show-all-if-ambiguous` (on) or `disable-completion` (off).
 Other shells start unchanged.
+
+With `restore_dir`, a new window opens where you last worked, even after every window was
+closed (kept in `~/.local/state/literm/last_dir`). It works with any shell. Starting `li`
+from a directory other than your home keeps that directory.
 
 ## Keys
 

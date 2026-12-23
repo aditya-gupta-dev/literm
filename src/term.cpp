@@ -23,47 +23,190 @@ static inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? 
 static inline Cell blank() { return Cell{ ' ', DEF_FG, T.c.bg }; }
 
 static void dirty(int y0, int y1) {
-	for (int y = clampi(y0, 0, T.rows - 1); y <= y1 && y < T.rows; y++) T.dirty[y] = 1;
+	y0 = clampi(y0, 0, T.rows - 1);
+	if (y1 > T.rows - 1) y1 = T.rows - 1;
+	if (y1 >= y0) memset(T.dirty + y0, 1, y1 - y0 + 1);
 	T.changed = true;
 }
 void term_mark_all() { dirty(0, T.rows - 1); }
 
+// Every row has a hidden cell in front (row[-1]) whose cp holds the row's extent: all cells
+// at or past it are default blanks. Clearing, scrollback and drawing only visit the used part.
+static inline uint32_t &extent(Cell *row) { return row[-1].cp; }
+static inline void grow_extent(Cell *row, int x) { if ((int)extent(row) < x) extent(row) = x; }
+
 static void clear_cells(Cell *row, int x0, int x1) {
 	Cell b = blank();
+	int e = extent(row);
+	if (b.bg == DEF_BG) {
+		if (x1 >= e) {
+			x1 = e;
+			if (x0 < e) extent(row) = x0;
+		}
+	} else if (x0 < x1) grow_extent(row, x1);
 	for (int x = x0; x < x1; x++) row[x] = b;
 }
 
 static Cell *new_row(int cols) {
-	Cell *r = (Cell *)malloc(sizeof(Cell) * cols);
+	Cell *r = (Cell *)malloc(sizeof(Cell) * (cols + 1)) + 1;
 	Cell b{ ' ', DEF_FG, DEF_BG };
+	extent(r) = 0;
 	for (int x = 0; x < cols; x++) r[x] = b;
 	return r;
 }
+static void free_row(Cell *r) { free(r - 1); }
+
+static int utf8(uint32_t c, char *o) {
+	if (c < 0x80) { o[0] = (char)c; return 1; }
+	if (c < 0x800) { o[0] = (char)(0xC0 | c >> 6); o[1] = (char)(0x80 | (c & 63)); return 2; }
+	if (c < 0x10000) {
+		o[0] = (char)(0xE0 | c >> 12); o[1] = (char)(0x80 | ((c >> 6) & 63)); o[2] = (char)(0x80 | (c & 63));
+		return 3;
+	}
+	o[0] = (char)(0xF0 | c >> 18); o[1] = (char)(0x80 | ((c >> 12) & 63));
+	o[2] = (char)(0x80 | ((c >> 6) & 63)); o[3] = (char)(0x80 | (c & 63));
+	return 4;
+}
 
 // ---- scrollback --------------------------------------------------------------
-static void sb_push(const Cell *row) {
+// Lines are packed: u16 cell count, then segments of equally styled cells:
+//   u16 characters | SEG_STYLE | SEG_WIDE,  u64 style (if SEG_STYLE),  UTF-8 text
+// so plain text costs about a byte per character instead of a 12-byte Cell. In SEG_WIDE
+// segments each character stands for a wide cell plus its dummy. Blank lines are null.
+// Lines sit back to back in a queue of chunks: pushed at the tail, dropped at the head.
+enum { SEG_STYLE = 0x8000, SEG_WIDE = 0x4000, SEG_MAX = 0x3fff, CHUNK = 32 * 1024 - 64 };
+struct Chunk { Chunk *next, *prev; size_t used, cap; int live; uint8_t d[]; };
+static Chunk *chead, *ctail;
+
+static void chunk_drop(Chunk *c) {   // no live lines left
+	if (chead == ctail) { c->used = 0; return; }
+	if (c == chead) { chead = c->next; chead->prev = nullptr; }
+	else { ctail = c->prev; ctail->next = nullptr; }
+	free(c);
+}
+
+static uint8_t *chunk_reserve(size_t n) {
+	if (!ctail || ctail->cap - ctail->used < n) {
+		if (ctail && !ctail->live) { free(ctail); chead = ctail = nullptr; }
+		size_t cap = n > (size_t)CHUNK ? n : (size_t)CHUNK;
+		Chunk *c = (Chunk *)malloc(sizeof(Chunk) + cap);
+		*c = Chunk{ nullptr, ctail, 0, cap, 0 };
+		if (ctail) ctail->next = c; else chead = c;
+		ctail = c;
+	}
+	return ctail->d + ctail->used;
+}
+
+static inline bool same_style(const Cell &a, const Cell &b) {
+	return !((a.cp ^ b.cp) & A_MASK) && a.fg == b.fg && a.bg == b.bg;
+}
+// a wide cell directly followed by its own dummy
+static inline bool wide_pair(const Cell *c, int x, int n) {
+	return (c[x].cp & A_WIDE) && x + 1 < n && c[x + 1].cp == (' ' | A_WDUMMY) &&
+	       c[x + 1].fg == c[x].fg && c[x + 1].bg == c[x].bg;
+}
+
+static uint8_t *pack(const Cell *row, int n) {   // n > 0
+	uint8_t *line = chunk_reserve(2 + (size_t)n * 14), *o = line;   // worst case
+	uint16_t h = (uint16_t)n;
+	memcpy(o, &h, 2); o += 2;
+	for (int x = 0; x < n;) {
+		Cell s = row[x];
+		bool wide = wide_pair(row, x, n);
+		uint32_t attr = s.cp & A_MASK;
+		if (wide) attr &= ~A_WIDE;
+		uint8_t *hdr = o;
+		o += 2;
+		h = wide ? SEG_WIDE : 0;
+		if (attr || s.fg != DEF_FG || s.bg != DEF_BG) {
+			uint64_t st = (uint64_t)attr << 32 | (uint64_t)s.fg << 25 | s.bg;   // 11 + 25 + 25 bits
+			h |= SEG_STYLE;
+			memcpy(o, &st, 8); o += 8;
+		}
+		int k = 0;
+		if (wide)
+			do { o += utf8(row[x].cp & CP_MASK, (char *)o); x += 2; k++; }
+			while (k < SEG_MAX && x < n && same_style(row[x], s) && wide_pair(row, x, n));
+		else
+			do {
+				uint32_t cp = row[x++].cp & CP_MASK;
+				if (cp < 0x80) *o++ = (uint8_t)cp; else o += utf8(cp, (char *)o);
+				k++;
+			} while (k < SEG_MAX && x < n && same_style(row[x], s) && !((s.cp & A_WIDE) && wide_pair(row, x, n)));
+		h |= k;
+		memcpy(hdr, &h, 2);
+	}
+	ctail->used += o - line;
+	ctail->live++;
+	return line;
+}
+
+struct Unpacked { Cell *c; int cap; };
+static Cell *unpack(const uint8_t *p, int *len, Unpacked *u) {
+	if (!p) { *len = 0; return nullptr; }
+	uint16_t n, h;
+	memcpy(&n, p, 2); p += 2;
+	if (n > u->cap) { free(u->c); u->c = (Cell *)malloc(sizeof(Cell) * n); u->cap = n; }
+	Cell *o = u->c, *end = o + n;
+	while (o < end) {
+		memcpy(&h, p, 2); p += 2;
+		uint32_t attr = 0, fg = DEF_FG, bg = DEF_BG;
+		if (h & SEG_STYLE) {
+			uint64_t st;
+			memcpy(&st, p, 8); p += 8;
+			attr = (uint32_t)(st >> 32) & A_MASK; fg = (st >> 25) & 0x1FFFFFF; bg = st & 0x1FFFFFF;
+		}
+		if (h & SEG_WIDE) attr |= A_WIDE;
+		for (int k = h & SEG_MAX; k > 0; k--) {
+			uint32_t cp = *p++;
+			if (cp >= 0x80) {
+				int more = cp >= 0xF0 ? 3 : cp >= 0xE0 ? 2 : 1;
+				cp &= 0x3F >> more;
+				while (more--) cp = cp << 6 | (*p++ & 0x3F);
+			}
+			*o++ = Cell{ cp | attr, fg, bg };
+			if (h & SEG_WIDE) *o++ = Cell{ ' ' | A_WDUMMY, fg, bg };
+		}
+	}
+	*len = n;
+	return u->c;
+}
+
+static Unpacked view_buf, sel_buf;   // so a view line stays valid while the selection is examined
+
+static void sb_push(Cell *row) {
 	if (!T.sb_cap) { T.sb_total++; return; }
-	int n = T.cols;
+	int n = extent(row);
 	while (n > 0 && (row[n - 1].cp & CP_MASK) == ' ' && row[n - 1].bg == DEF_BG &&
 	       !(row[n - 1].cp & (A_UNDER | A_REVERSE | A_STRIKE))) n--;
 	int idx;
-	if (T.sb_count < T.sb_cap) idx = (T.sb_head + T.sb_count++) % T.sb_cap;
-	else { idx = T.sb_head; T.sb_head = (T.sb_head + 1) % T.sb_cap; }
-	SbLine *l = &T.sb[idx];
-	if (n == 0) { free(l->c); l->c = nullptr; }
-	else {
-		l->c = (Cell *)realloc(l->c, sizeof(Cell) * n);
-		memcpy(l->c, row, sizeof(Cell) * n);
+	if (T.sb_count < T.sb_cap) {
+		idx = T.sb_head + T.sb_count++;
+		if (idx >= T.sb_cap) idx -= T.sb_cap;
+	} else {
+		idx = T.sb_head;
+		if (++T.sb_head == T.sb_cap) T.sb_head = 0;
+		if (T.sb[idx] && !--chead->live) chunk_drop(chead);
 	}
-	l->n = (uint16_t)n;
+	T.sb[idx] = n ? pack(row, n) : nullptr;
 	T.sb_total++;
 	if (T.view) T.view = clampi(T.view + 1, 0, T.sb_count);
 }
 
-static SbLine *sb_line(int i) { return &T.sb[(T.sb_head + i) % T.sb_cap]; }
+static uint8_t *&sb_line(int i) { return T.sb[(T.sb_head + i) % T.sb_cap]; }
+
+static void sb_pop() {   // drop the newest line
+	uint8_t *&l = sb_line(--T.sb_count);
+	T.sb_total--;
+	if (!l) return;
+	ctail->used = l - ctail->d;
+	l = nullptr;
+	if (!--ctail->live) chunk_drop(ctail);
+}
 
 static void sb_clear() {
-	for (int i = 0; i < T.sb_cap; i++) { free(T.sb[i].c); T.sb[i].c = nullptr; T.sb[i].n = 0; }
+	while (chead) { Chunk *n = chead->next; free(chead); chead = n; }
+	ctail = nullptr;
 	T.sb_count = T.sb_head = 0;
 	T.view = 0;
 }
@@ -147,19 +290,47 @@ static void put(uint32_t cp) {
 	}
 	Cell *row = T.lines[T.c.y];
 	int x = T.c.x;
-	if (T.insert && x + w < T.cols)
+	if (T.insert && x + w < T.cols) {
 		memmove(row + x + w, row + x, sizeof(Cell) * (T.cols - x - w));
+		extent(row) = T.cols;
+	}
 	// don't leave half of a wide character behind
-	if (row[x].cp & A_WDUMMY && x > 0) row[x - 1] = blank();
+	if (row[x].cp & A_WDUMMY && x > 0 && row[x - 1].cp & A_WIDE) row[x - 1] = blank();
 	if (row[x + w - 1].cp & A_WIDE && x + w < T.cols) row[x + w] = blank();
 
 	row[x] = Cell{ cp | T.c.attr | (w == 2 ? (uint32_t)A_WIDE : 0u), T.c.fg, T.c.bg };
 	if (w == 2) row[x + 1] = Cell{ ' ' | A_WDUMMY, T.c.fg, T.c.bg };
+	grow_extent(row, x + w);
 	lastc = cp;
 	T.dirty[T.c.y] = 1;
 	T.changed = true;
 	if (x + w < T.cols) T.c.x = x + w;
 	else { T.c.x = T.cols - 1; T.c.wrapnext = true; }
+}
+
+// A run of printable ASCII: same result as put() on each byte, one row at a time.
+static void put_ascii(const uint8_t *s, int n) {
+	if (T.c.gfx || T.insert) { while (n--) put(*s++); return; }
+	while (n > 0) {
+		if (T.c.wrapnext && T.autowrap) {
+			T.c.x = 0;
+			linefeed();
+		}
+		T.c.wrapnext = false;
+		Cell *row = T.lines[T.c.y];
+		int x = T.c.x, k = T.cols - x < n ? T.cols - x : n, end = x + k;
+		if (row[x].cp & A_WDUMMY && x > 0 && row[x - 1].cp & A_WIDE) row[x - 1] = blank();
+		if (row[end - 1].cp & A_WIDE && end < T.cols) row[end] = blank();
+		uint32_t attr = T.c.attr, fg = T.c.fg, bg = T.c.bg;
+		for (int i = 0; i < k; i++) row[x + i] = Cell{ s[i] | attr, fg, bg };
+		grow_extent(row, end);
+		T.dirty[T.c.y] = 1;
+		s += k; n -= k;
+		if (end < T.cols) T.c.x = end;
+		else { T.c.x = T.cols - 1; T.c.wrapnext = true; }
+	}
+	lastc = s[-1];
+	T.changed = true;
 }
 
 // ---- SGR --------------------------------------------------------------------------
@@ -211,9 +382,22 @@ static void sgr() {
 }
 
 // ---- modes --------------------------------------------------------------------------
+// The alternate screen only exists while in use (every way in erases it anyway).
+static void alt_alloc() {
+	T.alt = (Cell **)malloc(sizeof(Cell *) * T.rows);
+	for (int y = 0; y < T.rows; y++) T.alt[y] = new_row(T.cols);
+}
+static void alt_free() {
+	if (!T.alt) return;
+	for (int y = 0; y < T.rows; y++) free_row(T.alt[y]);
+	free(T.alt);
+	T.alt = nullptr;
+}
+
 static void swap_screen(bool to_alt) {
 	if (T.altscreen == to_alt) return;
 	T.altscreen = to_alt;
+	if (to_alt) alt_alloc(); else alt_free();
 	T.lines = to_alt ? T.alt : T.pri;
 	T.view = 0;
 	term_mark_all();
@@ -258,8 +442,8 @@ static void set_mode(bool on) {
 static void reply(const char *s) { pty_write(s, strlen(s)); }
 
 static void reset() {
-	Cell **pri = T.pri, **alt = T.alt;
-	T.lines = pri;
+	alt_free();
+	T.lines = T.pri;
 	T.altscreen = false;
 	memset(&T.c, 0, sizeof T.c);
 	T.c.fg = DEF_FG; T.c.bg = DEF_BG;
@@ -269,7 +453,7 @@ static void reset() {
 	T.insert = T.appcursor = T.bracketed = T.focus_events = T.sync = T.mouse_sgr = false;
 	T.mouse = 0; T.cursor_shape = 0;
 	for (int x = 0; x < T.cols; x++) T.tabs[x] = (x % 8 == 0);
-	for (int y = 0; y < T.rows; y++) { clear_cells(pri[y], 0, T.cols); clear_cells(alt[y], 0, T.cols); }
+	for (int y = 0; y < T.rows; y++) clear_cells(T.pri[y], 0, T.cols);
 	term_mark_all();
 }
 
@@ -284,6 +468,7 @@ static void csi(uint8_t f) {
 	case '@':
 		n = clampi(P(0, 1), 1, T.cols - T.c.x);
 		memmove(row + T.c.x + n, row + T.c.x, sizeof(Cell) * (T.cols - T.c.x - n));
+		extent(row) = T.cols;
 		clear_cells(row, T.c.x, T.c.x + n);
 		dirty(T.c.y, T.c.y);
 		break;
@@ -451,8 +636,12 @@ void term_feed(const uint8_t *s, size_t n) {
 				uneed = 0;
 				put(0xFFFD);
 			}
-			if (b >= 0x20 && b < 0x7f) put(b);
-			else if (b < 0x20 || b == 0x7f) control(b);
+			if (b >= 0x20 && b < 0x7f) {
+				size_t j = i + 1;
+				while (j < n && s[j] >= 0x20 && s[j] < 0x7f) j++;
+				put_ascii(s + i, (int)(j - i));
+				i = j - 1;
+			} else if (b < 0x20 || b == 0x7f) control(b);
 			else if ((b & 0xE0) == 0xC0) { ucp = b & 0x1F; uneed = 1; }
 			else if ((b & 0xF0) == 0xE0) { ucp = b & 0x0F; uneed = 2; }
 			else if ((b & 0xF8) == 0xF0) { ucp = b & 0x07; uneed = 3; }
@@ -512,17 +701,17 @@ void term_init(int cols, int rows, int scrollback) {
 	memset(&T, 0, sizeof T);
 	T.cols = cols; T.rows = rows;
 	T.pri = (Cell **)malloc(sizeof(Cell *) * rows);
-	T.alt = (Cell **)malloc(sizeof(Cell *) * rows);
-	for (int y = 0; y < rows; y++) { T.pri[y] = new_row(cols); T.alt[y] = new_row(cols); }
+	for (int y = 0; y < rows; y++) T.pri[y] = new_row(cols);
 	T.dirty = (uint8_t *)calloc(rows, 1);
 	T.tabs = (uint8_t *)calloc(cols, 1);
 	T.sb_cap = scrollback;
-	T.sb = scrollback ? (SbLine *)calloc(scrollback, sizeof(SbLine)) : nullptr;
+	T.sb = scrollback ? (uint8_t **)calloc(scrollback, sizeof(uint8_t *)) : nullptr;
 	reset();
 }
 
 static Cell *resize_row(Cell *r, int oc, int nc) {
-	r = (Cell *)realloc(r, sizeof(Cell) * nc);
+	r = (Cell *)realloc(r - 1, sizeof(Cell) * (nc + 1)) + 1;
+	if ((int)extent(r) > nc) extent(r) = nc;
 	Cell b{ ' ', DEF_FG, DEF_BG };
 	for (int x = oc; x < nc; x++) r[x] = b;
 	if (nc < oc && nc > 0 && (r[nc - 1].cp & A_WIDE)) r[nc - 1] = b;
@@ -540,35 +729,37 @@ void term_resize(int cols, int rows) {
 	Cursor *pc = T.altscreen ? &T.saved[0] : &T.c;
 	int shift = 0;
 	if (rows < orow) shift = clampi(pc->y - (rows - 1), 0, orow - rows);
-	for (int y = 0; y < shift; y++) { sb_push(T.pri[y]); free(T.pri[y]); }   // T.cols is still the old width
+	for (int y = 0; y < shift; y++) { sb_push(T.pri[y]); free_row(T.pri[y]); }   // T.cols is still the old width
 	int pulled = 0;
 	if (rows > orow && !T.altscreen && T.sb_count)
 		pulled = clampi(rows - orow, 0, T.sb_count);
 	T.cols = cols;
-	for (int y = 0; y < pulled; y++) {
-		SbLine *l = sb_line(T.sb_count - pulled + y);
+	for (int y = pulled - 1; y >= 0; y--) {
+		int len;
+		const Cell *l = unpack(sb_line(T.sb_count - 1), &len, &view_buf);
 		Cell *r = new_row(cols);
-		if (l->n) memcpy(r, l->c, sizeof(Cell) * (l->n < cols ? l->n : cols));
-		if (l->n > cols && (r[cols - 1].cp & A_WIDE)) r[cols - 1] = Cell{ ' ', DEF_FG, DEF_BG };
-		free(l->c); l->c = nullptr; l->n = 0;
+		extent(r) = len < cols ? len : cols;
+		if (len) memcpy(r, l, sizeof(Cell) * extent(r));
+		if (len > cols && (r[cols - 1].cp & A_WIDE)) r[cols - 1] = Cell{ ' ', DEF_FG, DEF_BG };
+		sb_pop();
 		np[y] = r;
 	}
-	T.sb_count -= pulled;
-	T.sb_total -= pulled;
 	int keep = orow - shift < rows - pulled ? orow - shift : rows - pulled;
 	for (int y = 0; y < keep; y++) np[pulled + y] = resize_row(T.pri[shift + y], oc, cols);
-	for (int y = shift + keep; y < orow; y++) free(T.pri[y]);
+	for (int y = shift + keep; y < orow; y++) free_row(T.pri[y]);
 	for (int y = pulled + keep; y < rows; y++) np[y] = new_row(cols);
 	free(T.pri);
 	T.pri = np;
 	pc->y += pulled - shift;
 
 	// alternate screen: truncate / pad
-	Cell **na = (Cell **)malloc(sizeof(Cell *) * rows);
-	for (int y = 0; y < rows; y++) na[y] = y < orow ? resize_row(T.alt[y], oc, cols) : new_row(cols);
-	for (int y = rows; y < orow; y++) free(T.alt[y]);
-	free(T.alt);
-	T.alt = na;
+	if (T.alt) {
+		Cell **na = (Cell **)malloc(sizeof(Cell *) * rows);
+		for (int y = 0; y < rows; y++) na[y] = y < orow ? resize_row(T.alt[y], oc, cols) : new_row(cols);
+		for (int y = rows; y < orow; y++) free_row(T.alt[y]);
+		free(T.alt);
+		T.alt = na;
+	}
 
 	T.lines = T.altscreen ? T.alt : T.pri;
 	T.rows = rows;
@@ -590,13 +781,10 @@ void term_resize(int cols, int rows) {
 // ---- view --------------------------------------------------------------------------
 const Cell *term_view_line(int y, int *len) {
 	int idx = T.sb_count - T.view + y;
-	if (idx < T.sb_count) {
-		SbLine *l = sb_line(idx);
-		*len = l->n;
-		return l->c;
-	}
-	*len = T.cols;
-	return T.lines[idx - T.sb_count];
+	if (idx < T.sb_count) return unpack(sb_line(idx), len, &view_buf);
+	Cell *l = T.lines[idx - T.sb_count];
+	*len = extent(l);
+	return l;
 }
 
 void term_scroll_view(int delta) {
@@ -609,9 +797,9 @@ static const Cell *abs_line(uint64_t a, int *len) {
 	uint64_t first = T.sb_total - T.sb_count;
 	if (a < first) { *len = 0; return nullptr; }
 	uint64_t i = a - first;
-	if (i < (uint64_t)T.sb_count) { SbLine *l = sb_line((int)i); *len = l->n; return l->c; }
+	if (i < (uint64_t)T.sb_count) return unpack(sb_line((int)i), len, &sel_buf);
 	i -= T.sb_count;
-	if (i < (uint64_t)T.rows) { *len = T.cols; return T.lines[i]; }
+	if (i < (uint64_t)T.rows) { *len = extent(T.lines[i]); return T.lines[i]; }
 	*len = 0;
 	return nullptr;
 }
@@ -659,26 +847,14 @@ void term_sel_clear() {
 	term_mark_all();
 }
 
-bool term_sel_has(uint64_t a, int x) {
-	if (!T.sel_on || T.sel_empty) return false;
+void term_sel_span(uint64_t a, int *from, int *to) {
+	*from = 0; *to = -1;
+	if (!T.sel_on || T.sel_empty) return;
 	uint64_t y0, y1; int x0, x1;
 	sel_normalized(&y0, &x0, &y1, &x1);
-	if (a < y0 || a > y1) return false;
-	if (a == y0 && x < x0) return false;
-	if (a == y1 && x > x1) return false;
-	return true;
-}
-
-static int utf8(uint32_t c, char *o) {
-	if (c < 0x80) { o[0] = (char)c; return 1; }
-	if (c < 0x800) { o[0] = (char)(0xC0 | c >> 6); o[1] = (char)(0x80 | (c & 63)); return 2; }
-	if (c < 0x10000) {
-		o[0] = (char)(0xE0 | c >> 12); o[1] = (char)(0x80 | ((c >> 6) & 63)); o[2] = (char)(0x80 | (c & 63));
-		return 3;
-	}
-	o[0] = (char)(0xF0 | c >> 18); o[1] = (char)(0x80 | ((c >> 12) & 63));
-	o[2] = (char)(0x80 | ((c >> 6) & 63)); o[3] = (char)(0x80 | (c & 63));
-	return 4;
+	if (a < y0 || a > y1) return;
+	*from = a == y0 ? x0 : 0;
+	*to = a == y1 ? x1 : T.cols - 1;
 }
 
 char *term_sel_text(size_t *outlen) {
@@ -692,6 +868,7 @@ char *term_sel_text(size_t *outlen) {
 		int len;
 		const Cell *l = abs_line(a, &len);
 		int s = a == y0 ? x0 : 0, e = a == y1 ? x1 : T.cols - 1;
+		if (e >= T.cols) e = T.cols - 1;   // selected before the window got narrower
 		if (e >= len) e = len - 1;
 		int last = s - 1;   // trim trailing blanks
 		for (int x = s; x <= e; x++)

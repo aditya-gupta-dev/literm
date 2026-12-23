@@ -59,6 +59,21 @@ static bool font_open(Font *f, const char *path) {
 	return true;
 }
 
+// Glyphs are stored gamma-corrected, so drawing can use the alpha as is.
+static uint8_t gamma_lut[256];
+static void gamma_init() {   // light-on-dark text needs a slight coverage boost: y = x^0.8
+	for (int i = 0; i < 256; i++) {
+		float x = i / 255.0f, y = x;
+		float x4 = x * x * x * x;   // solve y^5 = x^4 with Newton (no libm needed)
+		for (int k = 0; k < 12 && x > 0; k++) {
+			float y4 = y * y * y * y;
+			y -= (y4 * y - x4) / (5 * y4);
+		}
+		int v = (int)(y * 255 + 0.5f);
+		gamma_lut[i] = (uint8_t)(v > 255 ? 255 : v < 0 ? 0 : v);
+	}
+}
+
 // ---- cache: open addressing, key = cp | bold<<31 --------------------------
 struct Ent { uint32_t key; uint8_t *bmp; };
 static Ent *tab;
@@ -114,6 +129,7 @@ bool font_init(float px) {
 	if (!fmain.tried) {
 		if (!font_open(&fmain, cfg.font)) return false;
 		font_open(&fbold, cfg.font_bold);
+		gamma_init();
 	}
 	cache_flush();
 	cur_px = px;
@@ -159,7 +175,7 @@ static uint8_t *render(uint32_t cp, bool bold, int cells) {
 			if (g2) { f = &ffall[i]; gi = g2; break; }
 		}
 	}
-	int W = cw * cells;
+	int W = cw * cells, stride = glyph_stride(cells);
 	float s = f->scale;
 	int x0, y0, x1, y1, adv, lsb;
 	stbtt_GetGlyphBitmapBox(&f->info, gi, s, s, &x0, &y0, &x1, &y1);
@@ -173,24 +189,25 @@ static uint8_t *render(uint32_t cp, bool bold, int cells) {
 	int ox = x0 + (int)li_round((W - adv * s) * 0.5f);
 	int oy = baseline + y0;
 
-	uint8_t *out = (uint8_t *)calloc((size_t)W * ch, 1);
+	uint8_t *out = (uint8_t *)calloc((size_t)stride * ch, 1);
 	for (int y = 0; y < gh; y++) {
 		int ty = oy + y;
 		if (ty < 0 || ty >= ch) continue;
 		for (int x = 0; x < gw; x++) {
 			int tx = ox + x;
 			if (tx < 0 || tx >= W) continue;
-			out[ty * W + tx] = tmp[y * gw + x];
+			out[ty * stride + tx] = tmp[y * gw + x];
 		}
 	}
 	free(tmp);
 	if (bold && !fbold.ok) {   // synthetic bold: 1px horizontal dilation
 		for (int y = 0; y < ch; y++) {
-			uint8_t *r = out + y * W;
+			uint8_t *r = out + y * stride;
 			for (int x = W - 1; x > 0; x--)
 				if (r[x - 1] > r[x]) r[x] = r[x - 1];
 		}
 	}
+	for (int i = 0; i < stride * ch; i++) out[i] = gamma_lut[out[i]];
 	return out;
 }
 

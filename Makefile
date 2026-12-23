@@ -21,6 +21,9 @@ OBJ   = src/main.o src/term.o src/font.o src/config.o
 li: $(OBJ) $(GEN_O)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)   # C driver: no libstdc++ linked
 
+# parsing and drawing: worth ~16 KB of code
+src/term.o src/main.o: OPT += -O2
+
 src/%.o: src/%.cpp src/li.h $(GEN_H)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 

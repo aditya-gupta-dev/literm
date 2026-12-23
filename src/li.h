@@ -31,7 +31,7 @@ struct Config {
 	uint32_t fg, bg, cursor, selection;
 	uint32_t palette[16];
 	int cursor_style;          // 0 block, 1 bar, 2 underline
-	bool autocomplete, prompt;
+	bool autocomplete, prompt, restore_dir;
 	int scrollback, padding, fps;
 };
 extern Config cfg;
@@ -40,7 +40,9 @@ void config_load();
 // ---- font ----------------------------------------------------------------
 extern int cw, ch, baseline;   // cell size + baseline, in buffer pixels
 bool font_init(float px);      // (re)load at pixel size; flushes glyph cache
-const uint8_t *glyph(uint32_t cp, bool bold, int cells);  // cw*cells x ch alpha map, NULL = blank
+static inline int glyph_stride(int cells) { return (cw * cells + 3) & ~3; }   // room for 4-pixel SIMD
+// Gamma-corrected alpha map, glyph_stride(cells) x ch, zero past cw * cells. NULL = blank.
+const uint8_t *glyph(uint32_t cp, bool bold, int cells);
 
 // ---- terminal ------------------------------------------------------------
 struct Cursor {
@@ -50,11 +52,9 @@ struct Cursor {
 	bool gfx;                   // DEC special graphics in G0
 };
 
-struct SbLine { Cell *c; uint16_t n; };
-
 struct Term {
 	int rows, cols;
-	Cell **lines, **pri, **alt;
+	Cell **lines, **pri, **alt; // alt: null unless altscreen
 	bool altscreen;
 	uint8_t *dirty;             // per screen row
 	bool changed;               // something needs drawing
@@ -68,7 +68,7 @@ struct Term {
 	bool mouse_sgr;
 	int cursor_shape;           // DECSCUSR value, 0 = config default
 	// scrollback ring (oldest at sb_head)
-	SbLine *sb;
+	uint8_t **sb;               // packed lines, see term.cpp
 	int sb_cap, sb_count, sb_head;
 	uint64_t sb_total;          // lines ever pushed; absolute line of screen row r = sb_total + r
 	int view;                   // lines scrolled back
@@ -85,13 +85,14 @@ extern Term T;
 void term_init(int cols, int rows, int scrollback);
 void term_resize(int cols, int rows);
 void term_feed(const uint8_t *s, size_t n);
-const Cell *term_view_line(int y, int *len);   // y = visible row
+// y = visible row. Cells past len are default blanks. Valid until the next call.
+const Cell *term_view_line(int y, int *len);
 void term_scroll_view(int delta);              // + = back in history
 void term_mark_all();
 void term_sel_start(int x, int y, int mode);   // visible coords
 void term_sel_extend(int x, int y);
 void term_sel_clear();
-bool term_sel_has(uint64_t absy, int x);
+void term_sel_span(uint64_t absy, int *from, int *to);   // selected columns, inclusive; none: to < from
 char *term_sel_text(size_t *len);              // malloc'd utf-8
 
 // implemented in main.cpp

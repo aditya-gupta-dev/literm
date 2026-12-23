@@ -47,6 +47,11 @@ static inline bool wc_in(const uint32_t (*t)[2], int n, uint32_t c) {
 // Columns a codepoint occupies: 0, 1 or 2.
 static inline int wc_width(uint32_t c) {
 	if (c < 0x300) return 1;
+	// common ranges that need no search: box drawing, CJK, Hangul, Nerd Font icons
+	if (c >= 0x2500 && c <= 0x25fc) return 1;
+	if (c >= 0x4e00 && c <= 0x9fff) return 2;
+	if (c >= 0xac00 && c <= 0xd7a3) return 2;
+	if (c >= 0xe000 && c <= 0xf8ff) return 1;
 	if (wc_in(wc_zero, sizeof wc_zero / sizeof *wc_zero, c)) return 0;
 	if (c >= 0x1100 && wc_in(wc_wide, sizeof wc_wide / sizeof *wc_wide, c)) return 2;
 	return 1;
